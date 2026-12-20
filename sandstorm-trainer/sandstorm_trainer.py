@@ -117,7 +117,9 @@ UPDATE = Path(__file__).with_name("tracking.release")
 DIAGNOSTICS = os.getenv("SANDSTORM_BLACK_DIAGNOSTICS") == "1"
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 
+STICK_MODES = ("关闭", "仅敌人", "敌我双方")
 DEFAULT_OPTS = {
+    "stick": 1, "boxes": True, "threat": True,
     "master": True, "show_enemy": True, "show_ally": False, "show_arrows": True,
     "snaplines": False, "show_hpbar": True, "show_labels": True,
     "max_dist": 0, "fps": 60, "submit_mode": "dirty",
@@ -149,6 +151,9 @@ PANEL_ITEMS = [
     ("show_enemy", "显示敌人", "bool"),
     ("show_ally", "队友标记", "bool"),
     ("show_arrows", "屏外指示", "bool"),
+    ("threat", "杀意感知", "bool"),
+    ("stick", "火柴人", "cycle"),
+    ("boxes", "角色方框", "bool"),
     ("snaplines", "敌人连线", "bool"),
     ("show_hpbar", "血量条", "bool"),
     ("show_labels", "名称 + 距离文字", "bool"),
@@ -207,6 +212,8 @@ def load_opts(path=CONFIG_PATH):
         opts["submit_mode"] = "legacy"
     if opts.get("submit_mode") not in SUBMIT_MODES:
         opts["submit_mode"] = "dirty"
+    if opts["stick"] not in range(len(STICK_MODES)):
+        opts["stick"] = 1
     if opts.get("max_dist") not in DIST_OPTIONS:
         opts["max_dist"] = 0
     if opts.get("fps") not in FPS_OPTIONS:
@@ -241,6 +248,8 @@ def save_opts(opts, path=CONFIG_PATH):
 
 def opt_value_text(key, opts):
     v = opts.get(key, DEFAULT_OPTS.get(key))
+    if key == "stick":
+        return STICK_MODES[v]
     if key == "max_dist":
         return "不限" if not v else "%d m" % int(v)
     if key == "aim_fov":
@@ -260,7 +269,9 @@ def panel_adjust(opts, index, delta):
     if kind == "bool":
         opts[key] = not bool(opts.get(key, DEFAULT_OPTS[key]))
         return key
-    if key == "max_dist":
+    if key == "stick":
+        seq = tuple(range(len(STICK_MODES)))
+    elif key == "max_dist":
         seq = DIST_OPTIONS
     elif key == "aim_fov":
         seq = AIM_FOV_OPTIONS
@@ -814,7 +825,7 @@ class EspModel:
         return cmds
 
     def _world_reset(self, world):
-        self.pose.cache.clear()
+        self.pose.reset()
         self.world = world
         self.pc = 0
         self.level = 0
@@ -893,6 +904,35 @@ class EspModel:
         if name:
             self.ps_name[ps] = name
         return name
+
+    def has_target(self, actor):
+        """Both current combat slots count, independent of target identity."""
+        gm, ue = self.gm, self.ue
+        try:
+            controller = gm.u64(actor + 0x258)
+            if controller < 65536 or ue.class_name(ue.class_ptr(controller)) != "INSAISoldierController":
+                return False
+            handler = gm.u64(controller + 0x460)
+            if handler < 65536:
+                return False
+            visible, hidden = struct.unpack("<QQ", gm.read(handler + 0x30, 16))
+        except OSError:
+            return False
+        for memory in (visible, hidden):
+            if memory < 65536:
+                continue
+            try:
+                index, serial = struct.unpack("<ii", gm.read(memory + 0x28, 8))
+                if not 0 < index < ue.num_objects or serial <= 0:
+                    continue
+                chunk, slot = divmod(index, OBJ_CHUNK_SIZE)
+                item = ue.obj_chunks[chunk] + slot * OBJ_ITEM_STRIDE
+                pawn, actual = struct.unpack("<Q8xi", gm.read(item, 20))
+                if pawn >= 65536 and actual == serial:
+                    return True
+            except (IndexError, OSError):
+                continue
+        return False
 
     def _read_char(self, a):
         gm = self.gm
@@ -995,6 +1035,41 @@ def targets_disappeared(prev_keys, keys):
     return bool(prev_keys - keys)
 
 
+STICK_EDGES = (("neck", "pelvis", 90),) + tuple(
+    (a, b, limit) for side in ("l_", "r_") for a, b, limit in (
+        ("neck", side+"upperarm", 40),
+        (side+"upperarm", side+"forearm", 50),
+        (side+"forearm", side+"hand", 50),
+        ("pelvis", side+"calf", 70),
+        (side+"calf", side+"foot", 65),
+    )
+)
+
+
+def stick_shape(joints, pr, enemy):
+    points = {}
+    for key, pos in joints.items():
+        pixel = pr.project_cam(*pr.to_cam(pos))
+        if pixel and all(math.isfinite(v) and abs(v) < 4*max(pr.W, pr.H) for v in pixel):
+            points[key] = tuple(map(round, pixel))
+    if not {"neck", "pelvis"} <= points.keys() or not 20 < math.dist(joints["neck"], joints["pelvis"]) < 90:
+        return None
+    lines = [(points[a], points[b]) for a, b, limit in STICK_EDGES
+             if a in points and b in points and math.dist(joints[a], joints[b]) <= limit]
+    if "head" in points and math.dist(joints["head"], joints["neck"]) < 35:
+        x, y = points["head"]
+        radius = max(2, min(55, round(9*pr.f/pr.to_cam(joints["head"])[0])))
+        ring = [(round(x+radius*math.cos(i*math.pi/8)), round(y+radius*math.sin(i*math.pi/8)))
+                for i in range(16)]
+        lines.extend(zip(ring, ring[1:]+ring[:1]))
+        dx, dy = points["neck"][0]-x, points["neck"][1]-y
+        length = math.hypot(dx, dy)
+        if length > radius:
+            lines.append((points["neck"], (round(x+radius*dx/length), round(y+radius*dy/length))))
+    xs, ys = zip(*(point for pair in lines for point in pair))
+    return "stick", enemy, lines, (min(xs)-4, min(ys)-4, max(xs)+5, max(ys)+5)
+
+
 def build_primitives(model: EspModel, cmds, W, H, opts):
     prims = []
     stats = {"n_enemy": 0, "n_far": 0, "nearest": None}
@@ -1027,6 +1102,7 @@ def build_primitives(model: EspModel, cmds, W, H, opts):
         if is_enemy and (stats["nearest"] is None or c["dist"] < stats["nearest"]):
             stats["nearest"] = c["dist"]
         loc = c["loc"]
+        threat = is_enemy and opts.get("threat", True) and c.get("threat", False)
         feet = (loc[0], loc[1], loc[2] - half_h)
         head = (loc[0], loc[1], loc[2] + half_h)
         cf = pr.to_cam(feet); ch = pr.to_cam(head)
@@ -1048,7 +1124,15 @@ def build_primitives(model: EspModel, cmds, W, H, opts):
             cx = (x0 + x1) * 0.5
             if snaplines:
                 prims.append(("spline", is_enemy, cx, y1))
-            prims.append(("box", is_enemy, x0, y0, x1, y1))
+            if threat:
+                prims.append(("alert", round(max(11, min(W-11, x1+13))),
+                              round(max(14, min(H-14, y0+12)))))
+            if opts.get("boxes", True):
+                prims.append(("box", is_enemy, x0, y0, x1, y1))
+            if c.get("actor") and bh >= 18 and opts.get("stick", 0) >= (1 if is_enemy else 2):
+                shape = stick_shape(model.pose.joints(c["actor"], loc), pr, is_enemy)
+                if shape:
+                    prims.append(shape)
             if show_hpbar:
                 pct = max(0.0, min(1.0, c["hp"] / c["maxhp"]))
                 prims.append(("hpbar", is_enemy, x0, y0, y1, pct))
@@ -1098,7 +1182,7 @@ def build_primitives(model: EspModel, cmds, W, H, opts):
                 edge = "B" if dy > 0 else "T"
                 dx, dy = 0.0, (1.0 if dy > 0 else -1.0)
                 key = ax
-            arrows.append((edge, key, ax, ay, dx, dy, c["dist"], is_enemy))
+            arrows.append((edge, key, ax, ay, dx, dy, c["dist"], is_enemy, threat))
     # ---- 箭头沿边缘均匀分布 ----
     if arrows:
         for edge in ("L", "R", "T", "B"):
@@ -1110,7 +1194,7 @@ def build_primitives(model: EspModel, cmds, W, H, opts):
                 res = _spread([(a[1], a) for a in group], lo, hi, gap)
                 x = 64.0 if edge == "L" else W - 64.0
                 for y, a in res:
-                    prims.append(("arrow", a[7], x, y, a[4], a[5], a[6]))
+                    prims.append(("arrow", a[7], x, y, a[4], a[5], a[6], a[8]))
             elif edge == "T":
                 lo, hi, gap = 860.0, W - 110.0, 86.0
                 if hi < lo:
@@ -1118,13 +1202,13 @@ def build_primitives(model: EspModel, cmds, W, H, opts):
                 res = _spread([(a[1], a) for a in group], lo, hi, gap)
                 y = 96.0
                 for x, a in res:
-                    prims.append(("arrow", a[7], x, y, a[4], a[5], a[6]))
+                    prims.append(("arrow", a[7], x, y, a[4], a[5], a[6], a[8]))
             else:
                 lo, hi, gap = 120.0, W - 120.0, 86.0
                 res = _spread([(a[1], a) for a in group], lo, hi, gap)
                 y = H - 96.0
                 for x, a in res:
-                    prims.append(("arrow", a[7], x, y, a[4], a[5], a[6]))
+                    prims.append(("arrow", a[7], x, y, a[4], a[5], a[6], a[8]))
     return prims, stats
 
 # ============================================================================
@@ -1258,7 +1342,7 @@ class Overlay:
             return
         self._destroy_window()
         ex = win32con.WS_EX_LAYERED | win32con.WS_EX_TRANSPARENT | win32con.WS_EX_NOACTIVATE
-        style = win32con.WS_CHILD | win32con.WS_CLIPSIBLINGS
+        style = win32con.WS_CHILD | win32con.WS_CLIPSIBLINGS | win32con.WS_DISABLED
         hwnd = win32gui.CreateWindowEx(ex, self.CLASS_NAME, "MiaoESP", style,
                                        0, 0, 1, 1, parent_hwnd, 0, self.hinst, None)
         if not hwnd:
@@ -1830,7 +1914,12 @@ class Renderer:
         rects = [(0, 0, 760, 182)]         # 左上角 HUD
         for p in prims:
             kind = p[0]
-            if kind == "box":
+            if kind == "alert":
+                _, x, y = p
+                rects.append((x-12, y-15, x+13, y+16))
+            elif kind == "stick":
+                rects.append(p[3])
+            elif kind == "box":
                 _, is_enemy, x0, y0, x1, y1 = p
                 rects.append((x0 - 18, y0 - 6, x1 + 6, y1 + 6))      # 框 + 左侧血条
             elif kind == "spline":
@@ -1842,7 +1931,7 @@ class Renderer:
                 tw = _est_text_w(txt, 15)
                 rects.append((tx - 3, ty - 3, tx + tw + 10, ty + 24))
             elif kind == "arrow":
-                _, is_enemy, ax, ay, dx, dy, dist = p
+                _, is_enemy, ax, ay, dx, dy, dist, threat = p
                 rects.append((ax - 34, ay - 34, ax + 34, ay + 34))   # 箭头
                 cx = ax + dx * 26.0
                 cy = ay + dy * 26.0
@@ -1857,7 +1946,14 @@ class Renderer:
             rects = []      # 脏矩形已由 collect_rects() 预先计算；这里的 append 只是占位，不影响渲染
         for p in prims:
             kind = p[0]
-            if kind == "spline":
+            if kind == "stick":
+                _, is_enemy, segments, bounds = p
+                width = 2 if bounds[3] - bounds[1] > 100 else 1
+                dc.SelectObject(self.ov.pen(COL_ENEMY if is_enemy else COL_ALLY, width))
+                for start, end in segments:
+                    dc.MoveTo(*start)
+                    dc.LineTo(*end)
+            elif kind == "spline":
                 _, is_enemy, cx, cy = p
                 col = COL_SPLINE_ENEMY if is_enemy else COL_SPLINE_ALLY
                 dc.SelectObject(self.ov.pen(col, 1))
@@ -1892,8 +1988,8 @@ class Renderer:
                 tw = self.text(dc, tx, ty, s, col, 15, 700, shadow=True)
                 rects.append((tx - 2, ty - 2, tx + tw + 4, ty + 22))
             elif kind == "arrow":
-                _, is_enemy, ax, ay, dx, dy, dist = p
-                col = COL_ENEMY if is_enemy else COL_ALLY
+                _, is_enemy, ax, ay, dx, dy, dist, threat = p
+                col = COL_HP_MID if threat else (COL_ENEMY if is_enemy else COL_ALLY)
                 px, py = -dy, dx
                 s = 15.0
                 tip = (ax + dx * s, ay + dy * s)
@@ -1904,7 +2000,7 @@ class Renderer:
                 dc.LineTo(int(b2[0]), int(b2[1])); dc.LineTo(int(tip[0]), int(tip[1]))
                 dc.SelectObject(self.ov.pen(col, 5))
                 dc.MoveTo(int(tip[0]), int(tip[1])); dc.LineTo(int((b1[0] + b2[0]) / 2), int((b1[1] + b2[1]) / 2))
-                label = f"{dist:.0f}m"
+                label = ("! " if threat else "") + f"{dist:.0f}m"
                 lx = ax + dx * 26.0
                 ly = ay + dy * 26.0 - 9.0
                 dc.SelectObject(self.ov.font(14, 700))
@@ -1915,6 +2011,13 @@ class Renderer:
                 rects.append((min(ax, b1[0], b2[0], tip[0]) - 6, min(ay, b1[1], b2[1], tip[1]) - 6,
                               max(ax, b1[0], b2[0], tip[0]) + 6, max(ay, b1[1], b2[1], tip[1]) + 6))
                 rects.append((lx - 2, ly - 2, lx + tw + 4, ly + 22))
+        # Draw last so a label or another box cannot cover the alert.
+        for p in prims:
+            if p[0] == "alert":
+                _, x, y = p
+                dc.FillSolidRect((x-9, y-12, x+10, y+12), COL_HP_MID)
+                dc.FillSolidRect((x-2, y-8, x+3, y+2), COL_PANEL_BG)
+                dc.FillSolidRect((x-2, y+5, x+3, y+9), COL_PANEL_BG)
         if opts["master"]:
             self._hud(dc, W, H, model, opts, stats, prims)
         if self.panel is not None:
@@ -2393,6 +2496,9 @@ class Trainer:
             while self.running:
                 t_frame = time.perf_counter()
                 try:
+                    # Keep the overlay thread responsive even while the game is in menus.
+                    if win32gui.PumpWaitingMessages():
+                        break
                     self.tick()
                 except Exception:
                     self.log("循环异常:\n" + traceback.format_exc(), once=True)
@@ -2559,6 +2665,10 @@ class Trainer:
             self.renderer.panel = self._panel_data(w, h, cmds)
         else:
             self.renderer.panel = None
+        if self.opts["master"] and self.opts["show_enemy"] and self.opts["threat"]:
+            for c in cmds:
+                if c["kind"] == "enemy":
+                    c["threat"] = self.model.has_target(c["actor"])
         prims, stats = build_primitives(self.model, cmds, w, h, self.opts) if self.opts["master"] else ([], {})
         stats["notice"] = notice
         stats["aim_locked"] = bool(self.aim_locked)

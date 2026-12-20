@@ -13,6 +13,90 @@ def model():
                            view=((0,0,0),(0,0,0),75.,0.))
 
 class Review(unittest.TestCase):
+    def test_current_combat_target(self):
+        gm = Mock()
+        ue = Mock(gm=gm, num_objects=1000, obj_chunks=[0x50000])
+        ue.class_name.return_value = "INSAISoldierController"
+        gm.u64.side_effect = {0x10258: 0x20000, 0x20460: 0x30000}.__getitem__
+        m = s.EspModel(ue)
+        data = {0x40028: struct.pack("<ii", 11, 42),
+                0x50000 + 11*s.OBJ_ITEM_STRIDE: struct.pack("<Q8xi", 0x60000, 42)}
+        gm.read.side_effect = lambda ptr, n: data[ptr]
+        for slots, expected in (((0,0),False), ((0x40000,0),True), ((0,0x40000),True)):
+            data[0x30030] = struct.pack("<QQ", *slots)
+            self.assertEqual(m.has_target(0x10000), expected)
+        data[0x40028] = struct.pack("<ii", 11, 43)
+        self.assertFalse(m.has_target(0x10000))
+        gm.read.side_effect = OSError()
+        self.assertFalse(m.has_target(0x10000))
+
+    def test_target_indicator(self):
+        opts = dict(s.DEFAULT_OPTS, boxes=False, show_labels=False, show_hpbar=False)
+        bot = dict(enemy(), dist=20, threat=True)
+        for enabled in (True, False):
+            opts["threat"] = enabled
+            shapes, _ = s.build_primitives(model(), [bot], 1280,720,opts)
+            self.assertEqual(any(p[0]=="alert" for p in shapes), enabled)
+            shapes, _ = s.build_primitives(model(), [dict(bot, loc=(-2000,0,0))], 1280,720,opts)
+            self.assertEqual(shapes[0][0], "arrow")
+            self.assertEqual(shapes[0][-1], enabled)
+            s.Renderer(Mock()).collect_rects(shapes,1280,720)
+
+    def test_frozen_pose(self):
+        import pose
+        gm = Mock()
+        reader = pose.PoseReader(SimpleNamespace(gm=gm))
+        parts = {"neck": (0, (0,0,0)), "pelvis": (1, (0,0,0))}
+        def transform(x, z):
+            return pose.TRANSFORM.pack(0,0,0,1,x,0,z,1,1,1)
+        def sample(actor, x, z):
+            reader._frame = lambda a: (parts, 100000, transform(x, -85))
+            gm.read.return_value = transform(0,z) + transform(0,85)
+            return reader.joints(actor, (x,0,0))
+        with patch.object(pose.time, "monotonic", return_value=1.) as clock:
+            self.assertFalse(sample(1, 0, 140))
+            self.assertFalse(sample(1, 10, 140))
+            self.assertTrue(sample(1, 10, 141))
+            self.assertFalse(sample(2, 10, 141))
+            clock.return_value = 1.03
+            self.assertTrue(sample(1, 20, 141))
+            clock.return_value = 1.09
+            self.assertFalse(sample(1, 30, 141))
+            self.assertTrue(sample(1, 30, 142))
+            clock.return_value = 2.
+            self.assertFalse(sample(1, 30, 143))
+            self.assertTrue(sample(1, 30, 144))
+            gm.read.side_effect = OSError()
+            self.assertFalse(sample(1, 30, 144))
+            gm.read.side_effect = None
+            self.assertFalse(sample(1, 30, 145))
+
+    def test_stick_render(self):
+        m = model()
+        m.status = ""
+        m.pose = Mock()
+        m.pose.joints.return_value = {
+            "head": (1000,0,70), "neck": (1000,0,53), "pelvis": (1000,0,-5),
+            "l_upperarm": (1000,-18,48), "l_forearm": (1000,-36,25),
+            "l_hand": (1000,-50,10), "r_hand": (1000,800,0),
+        }
+        bot = dict(enemy(1000), actor=10, name="Bot", dist=10, hp=100, maxhp=100)
+        opts = dict(s.DEFAULT_OPTS, boxes=False, show_ally=True, show_labels=False, show_hpbar=False)
+        renderer = s.Renderer(Mock())
+        for mode, expected in ((0,0),(1,1),(2,2)):
+            opts["stick"] = mode
+            shapes, stats = s.build_primitives(m,[bot,dict(bot,kind="ally")],1280,720,opts)
+            self.assertEqual(len(shapes),expected)
+            for kind, _, lines, bounds in shapes:
+                self.assertEqual(kind, "stick")
+                self.assertEqual(len(lines), 21)
+                self.assertIn(bounds, renderer.collect_rects(shapes,1280,720))
+            dc = Mock()
+            renderer.draw(dc,1280,720,shapes,m,opts,stats)
+            self.assertEqual(dc.LineTo.call_count,21*expected)
+        m.pose.joints.return_value = {}
+        self.assertFalse(s.build_primitives(m,[bot],1280,720,opts)[0])
+
     def test_pose_turn(self):
         import pose
         gm = Mock()

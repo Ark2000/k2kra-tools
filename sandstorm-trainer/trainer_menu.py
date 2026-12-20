@@ -10,7 +10,7 @@ PAGES = {
     "quick": tuple(COMMANDS),
     "aim": ("aim_style", "aim_ads_only", "aim_part", "aim_strength", "advanced"),
     "advanced": AIM[3:],
-    "marks": ("mark_style", *MARKS),
+    "marks": ("mark_style", "threat", "stick", "boxes", *MARKS),
     "hud": ("hud_style", "custom"),
     "custom": HUD,
 }
@@ -60,6 +60,9 @@ HINTS = {
     "show_enemy": "控制敌方角色的屏幕标记。",
     "show_hpbar": "在方框左侧显示剩余生命值。",
     "show_labels": "在方框上方显示角色名称和距离。",
+    "threat": "敌方 Bot 有攻击目标时显示黄色感叹号。",
+    "stick": "仅绘制头、躯干和四肢。队友标记受 Delete 控制。",
+    "boxes": "单独控制方框，保留火柴人和血条。",
     "snaplines": "从屏幕底部画线指向敌人。",
     "max_dist": "隐藏超过指定距离的角色标记。",
     "hud_style": "切换会替换当前显示组合。隐藏后仍可按 F7。",
