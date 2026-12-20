@@ -4,6 +4,8 @@
 仅用于单机 / 本地主机 (Listen Server) 对抗 AI 的本地游戏。
 读取游戏数据绘制叠加层。开启吸附并锁定时写入视角，仅在游戏前台工作。
 """
+from pose import PoseReader
+import fast_commands as fast
 import trainer_menu as menu
 import tempfile, hashlib, types, tracking
 from pathlib import Path
@@ -120,15 +122,12 @@ DEFAULT_OPTS = {
     "snaplines": False, "show_hpbar": True, "show_labels": True,
     "max_dist": 0, "fps": 60, "submit_mode": "dirty",
     "aim_enabled": False, "aim_fov": 5.0, "aim_part": "head", "aim_strength": 14.0,
-    "aim_pick": "dist", "aim_ads_only": True, "aim_lead": 1,
+    "aim_pick": "dist", "aim_ads_only": True,
     "hud_enemy": True, "hud_nearest": True, "hud_aim": True, "hud_status": True,
     "hud_keys": True, "hud_fps": False, "hud_aim_cfg": False,
 }
 AIM_PICK_OPTIONS = ("dist", "angle")
 AIM_PICK_TEXT = {"dist": "最近距离", "angle": "最靠近准星"}
-AIM_LEAD_OPTIONS = (0, 1, 2, 3)
-AIM_LEAD_TEXT = {0: "关", 1: "标准 600 m/s", 2: "较慢 350 m/s", 3: "低速 200 m/s"}
-AIM_LEAD_SPEED = {1: 600.0, 2: 350.0, 3: 200.0}     # 弹速 m/s（数值越小提前量越大）
 SUBMIT_MODES = ("dirty", "full", "legacy")
 FPS_OPTIONS = (30, 60, 90, 120)
 DIST_OPTIONS = (0, 50, 100, 150, 200, 300)
@@ -160,7 +159,6 @@ PANEL_ITEMS = [
     ("aim_part", "瞄准部位", "cycle"),
     ("aim_strength", "跟随力度", "cycle"),
     ("aim_ads_only", "仅在开镜时启用", "bool"),
-    ("aim_lead", "移动预判", "cycle"),
     ("hud_enemy", "HUD · 敌人数量", "bool"),
     ("hud_nearest", "HUD · 最近敌人距离", "bool"),
     ("hud_aim", "HUD · 吸附状态", "bool"),
@@ -171,6 +169,7 @@ PANEL_ITEMS = [
 ]
 VK_F7, VK_F8, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN = 0x76, 0x77, 0x26, 0x28, 0x25, 0x27, 0x0D
 
+VK_F6 = 0x75
 VK_BACK = 0x08
 ITEM_INDEX = {item[0]: i for i, item in enumerate(PANEL_ITEMS)}
 PANEL_W = 460
@@ -218,8 +217,6 @@ def load_opts(path=CONFIG_PATH):
         opts["aim_part"] = "head"
     if opts.get("aim_pick") not in AIM_PICK_OPTIONS:
         opts["aim_pick"] = "dist"
-    if opts.get("aim_lead") not in AIM_LEAD_OPTIONS:
-        opts["aim_lead"] = 1
     if opts.get("aim_strength") not in AIM_STRENGTH_OPTIONS:
         opts["aim_strength"] = 14.0
     opts["aim_enabled"] = False  # 每次启动由用户手动开启
@@ -252,8 +249,6 @@ def opt_value_text(key, opts):
         return AIM_PART_TEXT.get(v, str(v))
     if key == "aim_pick":
         return AIM_PICK_TEXT.get(v, str(v))
-    if key == "aim_lead":
-        return AIM_LEAD_TEXT.get(int(v), str(v))
     if key == "aim_strength":
         return AIM_STRENGTH_TEXT.get(v, "%g" % float(v))
     return "● 开" if v else "○ 关"
@@ -273,8 +268,6 @@ def panel_adjust(opts, index, delta):
         seq = AIM_PART_OPTIONS
     elif key == "aim_pick":
         seq = AIM_PICK_OPTIONS
-    elif key == "aim_lead":
-        seq = AIM_LEAD_OPTIONS
     elif key == "aim_strength":
         seq = AIM_STRENGTH_OPTIONS
     else:
@@ -289,7 +282,7 @@ def panel_rect(W, H, panel_open, page="home"):
     if not panel_open:
         return None
     ph = 166 + len(menu.PAGES[page]) * PANEL_ROW_H
-    ph += {"home": 32, "hud": 56}.get(page, 0)
+    ph += {"home": 32, "hud": 56, "quick": 88}.get(page, 0)
     x = max(8, W - PANEL_W - PANEL_MARGIN_RIGHT)
     y = PANEL_Y
     if y + ph > H - 8:
@@ -661,6 +654,7 @@ class EspModel:
 
     def __init__(self, ue: UE):
         self.ue = ue
+        self.pose = PoseReader(ue)
         self.gm = ue.gm
         self.gi = 0
         self.world = 0
@@ -813,13 +807,14 @@ class EspModel:
                 continue
             cmds.append({"kind": "enemy" if team != self.local_team else "ally",
                          "loc": loc, "hp": hp, "maxhp": maxhp, "dist": dist,
-                         "name": name, "team": team, "ps": ps, "hh": hh})
+                         "name": name, "team": team, "ps": ps, "hh": hh, "actor": car})
         self.view = (cloc, crot, fov, ts)
         self.local_ok = local_ok
         self.ready = True
         return cmds
 
     def _world_reset(self, world):
+        self.pose.cache.clear()
         self.world = world
         self.pc = 0
         self.level = 0
@@ -1953,7 +1948,7 @@ class Renderer:
         for i, (label, value, kind, selected, key) in enumerate(panel["rows"]):
             if home and i == 4:
                 fill(20, top+5, w-40, 1, COL_PANEL_LINE)
-                text(21, top+10, "偏好设置", dim, 14)
+                text(21, top+10, "指令与设置", dim, 14)
                 top += 32
             if selected:
                 fill(10, top, w-20, PANEL_ROW_H-2, COL_PANEL_SEL)
@@ -1970,12 +1965,17 @@ class Renderer:
                 text(w-24, top+9, ("‹  "+value+"  ›") if selected else value,
                      accent if selected else COL_PANEL_TEXT, 16, "right")
             top += PANEL_ROW_H
+        if panel["page"] == "quick":
+            text(23, top+4, panel["roster"], accent, 15)
+            text(23, top+32, "待发指令   /   提交后控制台会自动收起", dim, 14)
+            text(23, top+54, panel["command"], size=15)
         if panel["page"] == "hud":
             text(23, top+9, "当前显示", dim, 14)
             text(23, top+30, panel["summary"], size=15)
         fill(18, h-96, w-36, 1, COL_PANEL_LINE)
         text(21, h-85, panel["hint"], dim, 15)
-        text(21, h-54, "↑ ↓  选择     ← →  调整     Enter  确认", size=14)
+        action = "发送" if panel["page"] == "quick" else "确认"
+        text(21, h-54, "↑ ↓  选择     ← →  调整     Enter  " + action, size=14)
         if not home:
             text(w-20, h-54, "Backspace  返回", dim, 14, "right")
         keycap(20, h-30, "F7", 36)
@@ -2007,7 +2007,6 @@ class Renderer:
                         parts.append("%g°" % float(opts.get("aim_fov", 5.0)))
                         parts.append(AIM_PART_TEXT.get(opts.get("aim_part", "head"), "头部"))
                         parts.append(AIM_STRENGTH_TEXT.get(opts.get("aim_strength", 14.0), "中"))
-                        parts.append("提前量 " + AIM_LEAD_TEXT.get(int(opts.get("aim_lead", 1)), "标准"))
                     lines.append((" · ".join(parts), COL_PANEL_ACCENT if locked else COL_HUD_DIM, 14, 600))
                 else:
                     lines.append(("吸附: 关", COL_HUD_DIM, 14, 600))
@@ -2034,6 +2033,13 @@ class Trainer:
         self.opts = load_opts()
         self.panel_open = False
         self.menu = menu.Menu()
+        self.drafts = {k: spec[3] for k, spec in fast.COMMANDS.items()}
+        self._pending_command = None
+        self._command_result = ""
+        self._history_path = Path(os.getenv("LOCALAPPDATA", "")) / "Insurgency/Saved/Config/WindowsClient/Input.ini"
+        self._last_send = None
+        self._last_request = None
+        self._result_until = 0.
         self._save_at = None
         self._notice_until = 0.
         self._notice = ""
@@ -2207,10 +2213,15 @@ class Trainer:
             self._reset_aim()
             return
         self.aim_locked = False
+        # Only resolve animated targets while assistance is active. Preserve
+        # the root for range and the existing ESP box.
+        part = self.opts["aim_part"]
+        for c in cmds:
+            if c["kind"] == "enemy" and c.get("actor"):
+                c["aim_point"] = m.pose.point(c["actor"], c["loc"], part)
         target = self.tracker.step(
             cmds, m.view, now, AIM_PART_RATIO[self.opts["aim_part"]],
-            self.opts["aim_fov"], self.opts["aim_pick"], self.opts["aim_strength"],
-            AIM_LEAD_SPEED.get(self.opts["aim_lead"], 0.))
+            self.opts["aim_fov"], self.opts["aim_pick"], self.opts["aim_strength"])
         if target is None:
             self._last_output = None
             return
@@ -2249,6 +2260,7 @@ class Trainer:
     def _poll_inputs(self, active):
         if not active:
             self._focused = False
+            self._pending_command = None
             self._reset_aim()
             self.panel_open = False
             self._notice_until = 0.
@@ -2256,7 +2268,7 @@ class Trainer:
         if not self._focused:
             self._focused = True
             self._repeat_state.clear()
-            keys = (VK_INSERT, VK_DELETE, VK_HOME, VK_END, VK_F7, VK_F8,
+            keys = (VK_INSERT, VK_DELETE, VK_HOME, VK_END, VK_F6, VK_F7, VK_F8,
                     VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_BACK)
             self._hotkey_state = {k: bool(win32api.GetAsyncKeyState(k) & 0x8000) for k in keys}
             return
@@ -2314,14 +2326,19 @@ class Trainer:
                         (VK_DELETE, "show_ally"), (VK_HOME, "show_arrows")):
             if self._key_pressed(vk):
                 self._change(key, 1, shortcut=True)
+        quick = self._key_pressed(VK_F6)
         toggle = self._key_pressed(VK_F7)
         back = self._key_pressed(VK_BACK)
         enter = self._key_pressed(VK_RETURN)
         now = time.monotonic()
         up, down, left, right = (self._key_repeat(k, now) for k in (VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT))
-        if toggle:
-            self.panel_open = not self.panel_open
+        if toggle or quick:
+            self.panel_open = (not self.panel_open or self.menu.page != "quick") if quick else not self.panel_open
             self.menu = menu.Menu()
+            self._result_until = 0.
+            if quick and self.panel_open:
+                self.menu.move(menu.HOME.index("quick"))
+                self.menu.enter()
             self._notice_until = 0.
             self._repeat_state.clear()
             if self.overlay:
@@ -2334,9 +2351,18 @@ class Trainer:
                 self.panel_open = False
             return
         if up or down:
+            self._result_until = 0.
             self.menu.move(down - up)
             return
         key = self.menu.key
+        if key in fast.COMMANDS:
+            if enter:
+                self._pending_command = (key, self.drafts[key])
+            elif left != right:
+                _, lo, hi, _ = fast.COMMANDS[key]
+                self.drafts[key] = max(lo, min(hi, self.drafts[key] + right - left))
+                self._result_until = 0.
+            return
         if key in menu.PAGES:
             if enter or right:
                 self.menu.enter()
@@ -2351,10 +2377,11 @@ class Trainer:
                 self._repeat_state.pop(VK_RIGHT, None)
 
     def run(self):
+        self.drafts.update(fast.history(self._history_path)[1])
         print("=" * 66)
         print("  小喵 Insurgency: Sandstorm 本地训练助手 (ESP Overlay)")
         print("  仅用于本地游戏 (Local Game / Listen Server 打 AI)")
-        print("  热键: INSERT 总开关 | DELETE 队友 | HOME 箭头 | F8 瞄准吸附 | F7 设置面板 | END 退出")
+        print("  热键: F6 快速指令 | INSERT 总开关 | DELETE 队友 | HOME 箭头 | F8 瞄准吸附 | F7 设置面板 | END 退出")
         print("  提示: 进入主菜单后才会连接并显示叠加层；游戏切到后台时自动隐藏。")
         print("=" * 66, flush=True)
         self.overlay = Overlay()
@@ -2378,6 +2405,27 @@ class Trainer:
                 self.fps_ema = self.fps_ema * 0.9 + (1.0 / elapsed) * 0.1 if self.fps_ema > 0 else (1.0 / elapsed)
         finally:
             self.shutdown()
+
+    def _send_quick(self, key, number):
+        def local_match():
+            m = self.model
+            return (m and m.ready and m.pc and m.world and m.view
+                    and self.gm.u64(m.world + OFF_WORLD_AUTHGAME) >= 0x10000)
+        try:
+            if (self._last_request and self._last_request[:2] == (key, number)
+                    and time.monotonic() - self._last_request[2] < 1.2):
+                return
+            before, _ = fast.history(self._history_path)
+            line = fast.send(self.game_hwnd, self.gm.pid, key, number, local_match)
+            self._last_request = (key, number, time.monotonic())
+            self._last_send = (key, number, before, line, time.monotonic())
+            self._command_result = "已模拟按键，等待控制台记录…"
+            self.log("快速指令 " + line)
+        except (RuntimeError, OSError, win32gui.error, ValueError) as exc:
+            self._last_send = self._last_request = None
+            self._command_result = str(exc) if isinstance(exc, RuntimeError) else "发送中断，请检查游戏控制台。"
+            self.log(f"快速指令未完成 {exc}")
+        self._result_until = time.monotonic() + 8
 
     def tick(self):
         now = time.time()
@@ -2421,6 +2469,11 @@ class Trainer:
         fg = win32gui.GetForegroundWindow()
         active = (fg == self.game_hwnd) and not win32gui.IsIconic(self.game_hwnd)
         self._poll_inputs(active)
+        pending = None
+        if not active or not self.panel_open or self.menu.page != "quick":
+            self._pending_command = None
+        elif self._pending_command and not self._hotkey_state.get(VK_RETURN):
+            pending, self._pending_command = self._pending_command, None
         if not self.running:
             return
         notice = self._notice if time.monotonic() < self._notice_until else ""
@@ -2472,6 +2525,8 @@ class Trainer:
                     self.overlay.hide("not_ready")
             return
         self._not_ready_since = 0.0
+        if pending and self.panel_open and self.menu.page == "quick":
+            self._send_quick(*pending)
         # 瞄准吸附（写 ControlRotation）：仅总开关打开、本地存活对局且游戏在前台时生效
         if (self.opts["aim_enabled"] and self.opts["master"] and not self.panel_open
                 and self.model.local_ps in self.model.ps_team):
@@ -2501,7 +2556,7 @@ class Trainer:
                 self._last_raise_t = now
         # 设置面板数据（F7 打开时显示）
         if self.panel_open:
-            self.renderer.panel = self._panel_data(w, h)
+            self.renderer.panel = self._panel_data(w, h, cmds)
         else:
             self.renderer.panel = None
         prims, stats = build_primitives(self.model, cmds, w, h, self.opts) if self.opts["master"] else ([], {})
@@ -2512,13 +2567,15 @@ class Trainer:
         self.overlay.render(lambda dc, W, H: self.renderer.draw(dc, W, H, prims, self.model, self.opts, stats), rects, self.renderer.panel)
         self._poll_black(cx, cy, w, h)
 
-    def _panel_data(self, width, height):
+    def _panel_data(self, width, height, cmds=()):
         opts, page = self.opts, self.menu.page
         rows = []
         for key in menu.PAGES[page]:
             if key in menu.PAGES:
                 label, kind = menu.TITLES[key], "link"
-                if key == "aim":
+                if key == "quick":
+                    value = "Bot"
+                elif key == "aim":
                     value = " · ".join(opt_value_text(k, opts) for k in ("aim_part", "aim_strength", "aim_fov"))
                 elif key in ("marks", "hud"):
                     value = menu.preset_name("mark_style" if key == "marks" else "hud_style", opts)
@@ -2526,6 +2583,9 @@ class Trainer:
                     value = opt_value_text("aim_pick", opts)
                 else:
                     value = f'{sum(opts[k] for k in menu.HUD)} / {len(menu.HUD)}'
+            elif key in fast.COMMANDS:
+                label, kind = fast.COMMANDS[key][0], "cycle"
+                value = fast.value_text(key, self.drafts[key])
             elif key in menu.PRESETS:
                 label, kind, value = menu.PRESETS[key][0], "cycle", menu.preset_name(key, opts)
             else:
@@ -2538,9 +2598,25 @@ class Trainer:
         hint = menu.HINTS.get(self.menu.key, "调整左上角显示，关闭面板后保留。")
         if self._notice.startswith("保存失败") and time.monotonic() < self._notice_until:
             hint = self._notice
+        line = roster = ""
+        if page == "quick":
+            roster, _ = fast.roster(self.model, cmds)
+            if self._last_send:
+                key, number, before, typed, sent = self._last_send
+                if time.monotonic() - sent >= .45:
+                    records, _ = fast.history(self._history_path)
+                    if records and records != before and records[-1] == typed:
+                        self._command_result = "游戏已记录 " + key + " " + fast.value_text(key, number)
+                    else:
+                        self._command_result = "未见匹配的新记录，请核对控制台和名单。"
+                    self._last_send = None
+            line = fast.command(self.menu.key, self.drafts[self.menu.key])
+            status = "右侧为待发值"
+            if time.monotonic() < self._result_until:
+                hint = self._command_result
         x, y, w, h = panel_rect(width, height, True, page)
         return dict(rows=rows, x=x, y=y, w=w, h=h, page=page, title=menu.TITLES[page],
-                    hint=hint, status=status, summary=summary or "已隐藏")
+                    hint=hint, command=line, roster=roster, status=status, summary=summary or "已隐藏")
 
     def _black_ctx(self):
         try:

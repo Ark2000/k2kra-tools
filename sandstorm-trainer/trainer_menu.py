@@ -1,25 +1,29 @@
 """Settings navigation. Menu state is independent of the game and renderer."""
-HOME = ("master", "aim_enabled", "show_ally", "show_arrows", "aim", "marks", "hud")
+from fast_commands import COMMANDS
+
+HOME = ("master", "aim_enabled", "show_ally", "show_arrows", "quick", "aim", "marks", "hud")
 HUD = ("hud_enemy", "hud_nearest", "hud_aim", "hud_status", "hud_keys", "hud_fps", "hud_aim_cfg")
 MARKS = ("show_enemy", "show_hpbar", "show_labels", "show_arrows", "snaplines", "max_dist")
-AIM = ("aim_ads_only", "aim_part", "aim_strength", "aim_pick", "aim_fov", "aim_lead")
+AIM = ("aim_ads_only", "aim_part", "aim_strength", "aim_pick", "aim_fov")
 PAGES = {
     "home": HOME,
+    "quick": tuple(COMMANDS),
     "aim": ("aim_style", "aim_ads_only", "aim_part", "aim_strength", "advanced"),
     "advanced": AIM[3:],
     "marks": ("mark_style", *MARKS),
     "hud": ("hud_style", "custom"),
     "custom": HUD,
 }
-TITLES = {"home": "训练助手", "aim": "瞄准设置", "marks": "视觉标记",
+TITLES = {"quick": "快速指令", "home": "训练助手", "aim": "瞄准设置", "marks": "视觉标记",
           "hud": "界面显示", "advanced": "高级瞄准", "custom": "自定义显示"}
 SHORTCUTS = dict(zip(HOME[:4], ("Insert", "F8", "Delete", "Home")))
+SHORTCUTS["quick"] = "F6"
 PRESETS = {
     "aim_style": ("跟随风格", AIM, {
-        "默认": (True, "head", 14., "dist", 5., 1),
-        "轻柔": (True, "head", 7., "angle", 5., 1),
-        "均衡": (True, "head", 14., "angle", 5., 1),
-        "快速": (True, "head", 28., "angle", 5., 1),
+        "默认": (True, "head", 14., "dist", 5.),
+        "轻柔": (True, "head", 7., "angle", 5.),
+        "均衡": (True, "head", 14., "angle", 5.),
+        "快速": (True, "head", 28., "angle", 5.),
     }),
     "mark_style": ("标记方案", MARKS, {
         "简洁": (True, False, False, False, False, 0),
@@ -34,6 +38,10 @@ PRESETS = {
     }),
 }
 HINTS = {
+    "quick": "在本地对局中调整双方 Bot 数量和 AI 难度。",
+    "SoloEnemies": "敌方配额 1–64，实际出场人数由模式决定。",
+    "FriendlyBotQuota": "友方配额 0–32，选 0 可请求取消友方 Bot。",
+    "AIDifficulty": "0.0 最低，1.0 最高。每次调整 0.1。",
     "master": "关闭后仍可按 F7 打开设置，按 Insert 恢复。",
     "aim_enabled": "按 F8 快速切换。打开面板时暂停辅助瞄准。",
     "show_ally": "用绿色标记队友，方便区分阵营。",
@@ -43,12 +51,11 @@ HINTS = {
     "hud": "调整左上角的信息量，也可以逐项自定义。",
     "aim_style": "切换会重设瞄准参数。各方案均仅在开镜时启用。",
     "aim_ads_only": "开启后，松开开镜键即可停止跟随。",
-    "aim_part": "按角色姿态估算目标高度。",
+    "aim_part": "随骨骼跟踪碰撞中心，姿态缺失时按身高估算。",
     "aim_strength": "力度越小，视角转动越缓慢。",
-    "advanced": "选择目标优先级、角度范围与移动预判。",
+    "advanced": "选择目标优先级和角度范围。",
     "aim_pick": "多人同时进入范围时，决定优先跟随谁。",
     "aim_fov": "角度越小，目标越靠近准星才生效。",
-    "aim_lead": "按假设弹速估算提前量，数值越低，提前量越大。",
     "mark_style": "切换会重设标记细节，并取消距离限制。",
     "show_enemy": "控制敌方角色的屏幕标记。",
     "show_hpbar": "在方框左侧显示剩余生命值。",

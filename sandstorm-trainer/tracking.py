@@ -6,23 +6,6 @@ def wrap(degrees):
     return (degrees + 180) % 360 - 180
 
 
-def velocity(previous, loc, now):
-    """Filter horizontal motion only. Stance transitions change capsule Z."""
-    if previous:
-        old, stamp, speed = previous
-        dt = now - stamp
-        if 0 <= dt < .004:
-            return previous
-        if 0 < dt <= .15:
-            vx, vy = ((loc[i] - old[i]) / dt for i in (0, 1))
-            if math.hypot(vx, vy) <= 1800:
-                k = -math.expm1(-dt / .026)
-                if vx * speed[0] + vy * speed[1] < 0:
-                    k = 1.0
-                return loc, now, tuple(a + k * (b - a) for a, b in zip(speed, (vx, vy)))
-    return loc, now, (0., 0.)
-
-
 def select(cmds, camera, ratio, limit, mode, last):
     origin, rot, _, _ = camera
     if not all(map(math.isfinite, (*origin, *rot))):
@@ -33,8 +16,11 @@ def select(cmds, camera, ratio, limit, mode, last):
     for c in cmds:
         if c['kind'] != 'enemy' or not c.get('ps'):
             continue
-        x, y, z = (v - o for v, o in zip(c['loc'], origin))
-        point = x, y, z + ratio * c['hh']
+        target = c.get('aim_point')
+        if target is None:
+            x, y, z = c['loc']
+            target = (x, y, z + ratio * c['hh'])
+        point = tuple(v - o for v, o in zip(target, origin))
         distance = math.hypot(*point)
         if not math.isfinite(distance) or distance < .001:
             continue
@@ -53,29 +39,20 @@ def select(cmds, camera, ratio, limit, mode, last):
 
 class Tracker:
     def __init__(self):
-        self.motion = {}
         self.last = None
         self.time = None
         self.bearing = None
 
-    def step(self, cmds, camera, now, ratio, limit, mode, strength, speed):
+    def step(self, cmds, camera, now, ratio, limit, mode, strength):
         if self.time is None or not 0 < now - self.time <= .15:
             self.__init__()
         dt = 1/60 if self.time is None else now - self.time
         self.time = now
-        self.motion = {c['ps']: velocity(self.motion.get(c['ps']), c['loc'], now)
-                       for c in cmds if c['kind'] == 'enemy' and c.get('ps')
-                       and all(map(math.isfinite, c['loc']))}
         choice = select(cmds, camera, ratio, limit, mode, self.last)
         if not choice:
             self.last = self.bearing = None
             return None
         _, key, (x, y, z) = choice
-        if speed:
-            vx, vy = self.motion[key][2]
-            flight = math.hypot(x, y, z) / (100 * speed)
-            x += vx * flight
-            y += vy * flight
         bearing = (math.degrees(math.atan2(z, math.hypot(x, y))),
                    math.degrees(math.atan2(y, x)))
         delta = (0., 0.)
@@ -97,6 +74,6 @@ def smooth(current, solution):
 def self_test():
     camera = ((0., 0., 0.), (0., 0., 0.), 75., 0.)
     sample = dict(kind='enemy', ps=1, loc=(2000., 0., 0.), hh=85.)
-    result = Tracker().step([sample], camera, 1., 0., 5., 'angle', 14., 600.)
+    result = Tracker().step([sample], camera, 1., 0., 5., 'angle', 14.)
     if not result or smooth((0., 0.), result) != (0., 0.):
         raise ValueError('tracking self-test failed')

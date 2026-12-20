@@ -13,6 +13,34 @@ def model():
                            view=((0,0,0),(0,0,0),75.,0.))
 
 class Review(unittest.TestCase):
+    def test_pose_turn(self):
+        import pose
+        gm = Mock()
+        reader = pose.PoseReader(SimpleNamespace(gm=gm))
+        reader.cache[(0x30000, 0x40000)] = (114, {"b_ch_head": (8, (6., 0., 0.))})
+        gm.u64.side_effect = {0x10280: 0x20000, 0x20490: 0x30000, 0x205B8: 0x40000}.__getitem__
+        gm.u32.return_value = 1
+        data = {0x204D0: struct.pack("<Qii", 0x50000, 114, 124),
+                0x50180: pose.TRANSFORM.pack(0,0,0,1, 14,0,154, 1,1,1)}
+        gm.read.side_effect = lambda ptr, size: data[ptr]
+        bot = enemy()
+        bot["loc"] = (2000,0,-70)
+        tracker = tr.Tracker()
+        for i, (z,w,y) in enumerate(((0,1,0),(.5**.5,.5**.5,20),(1,0,0))):
+            data[0x201D0] = pose.TRANSFORM.pack(0,0,z,w, 2000,0,-154, 1,1,1)
+            point = reader.point(0x10000,bot["loc"],"head")
+            self.assertAlmostEqual(point[1],y,places=4)
+            self.assertAlmostEqual(point[0],2020-20*i,places=4)
+            bot["aim_point"] = point
+            result = tracker.step([bot],model().view,1+i/60,64/85,5,"angle",14)
+            self.assertAlmostEqual(result[0][1],math.degrees(math.atan2(y,2000)),places=4)
+        data[0x50180] = bytes(48)
+        bot["aim_point"] = reader.point(0x10000,bot["loc"],"head")
+        self.assertIsNone(bot["aim_point"])
+        self.assertEqual(tr.select([bot],model().view,64/85,5,"angle",None)[2], (2000,0,-6))
+        gm.read.side_effect = OSError("stale")
+        self.assertIsNone(reader.point(0x10000,bot["loc"],"head"))
+
     def test_fractional_health_and_death_flags(self):
         gm = Mock()
         gm.u64.return_value = 0x20000
@@ -40,6 +68,78 @@ class Review(unittest.TestCase):
                                dist=64.9, name=name, ps=ps, hh=hh)
                     shapes, _ = s.build_primitives(model(), [cmd], 2560, 1600, s.DEFAULT_OPTS)
                     self.assertIn("box", [shape[0] for shape in shapes])
+
+    def test_command_feedback(self):
+        t = s.Trainer()
+        t.model = SimpleNamespace(ready=True, pc=1, local_ps=1, ps_team={1:0,2:0,3:1,4:1})
+        t.menu.move(s.menu.HOME.index("quick"))
+        t.menu.enter()
+        with tempfile.TemporaryDirectory() as d:
+            t._history_path = Path(d)/"Input.ini"
+            t.log = Mock()
+            with patch.object(s.fast, "send", return_value="adminsetgamemodeproperty soloenemies 17") as send, patch.object(s.time, "monotonic", return_value=1.) as clock:
+                t._send_quick("SoloEnemies",17)
+                t._send_quick("SoloEnemies",17)
+                send.assert_called_once()
+                t._history_path.write_text("HistoryBuffer=adminsetgamemodeproperty soloenemies 17")
+                clock.return_value = 1.6
+                panel = t._panel_data(1280,720,[{"ps":3},{"ps":2}])
+                self.assertIn("游戏已记录",panel["hint"])
+                self.assertIn("敌方名单 2    检出存活 1    队友 1",panel["roster"])
+
+    def test_quick_ignores_existing_history_and_matching_roster(self):
+        t = s.Trainer()
+        t.menu.move(s.menu.HOME.index("quick"))
+        t.menu.enter()
+        t.model = SimpleNamespace(ready=True, pc=1, local_ps=1, ps_team={1:0, 2:1})
+        t.drafts["SoloEnemies"] = 1
+        with tempfile.TemporaryDirectory() as d:
+            t._history_path = Path(d)/"Input.ini"
+            original = "HistoryBuffer=AdminSetGamemodeProperty SoloEnemies 1"
+            t._history_path.write_text(original)
+            old, _ = s.fast.history(t._history_path)
+            typed = "adminsetgamemodeproperty soloenemies 1"
+            t._result_until = math.inf
+            for content in (original, original + chr(10) + "HistoryBuffer=other", original.lower()):
+                t._last_send = ("SoloEnemies", 1, old, typed, 0)
+                t._history_path.write_text(content)
+                panel = t._panel_data(1280, 720)
+                self.assertIn("游戏已记录" if content == original.lower() else "未见匹配", panel["hint"])
+            self.assertEqual(s.fast.history(t._history_path)[1], {"SoloEnemies": 1})
+
+    def test_fast_commands(self):
+        t = s.Trainer()
+        held = set()
+        def press(k):
+            held.add(k)
+            t.handle_hotkeys()
+            held.clear()
+            t.handle_hotkeys()
+        with patch.object(s.win32api, "GetAsyncKeyState", side_effect=lambda k: 32768 if k in held else 0):
+            press(s.VK_F6)
+            self.assertEqual(t.menu.page, "quick")
+            press(s.VK_RIGHT)
+            self.assertIsNone(t._pending_command)
+            self.assertEqual(t._panel_data(1280,720)["command"], "AdminSetGamemodeProperty SoloEnemies 17")
+            press(s.VK_DOWN)
+            press(s.VK_RETURN)
+            self.assertEqual(t._pending_command, ("FriendlyBotQuota", 4))
+            press(s.VK_F6)
+            self.assertFalse(t.panel_open)
+        self.assertEqual(s.fast.command("AIDifficulty", 7), "AdminSetGamemodeProperty AIDifficulty 0.7")
+        for key, (_, lo, hi, _) in s.fast.COMMANDS.items():
+            for value in (lo-1, hi+1, "1"):
+                with self.assertRaises(ValueError):
+                    s.fast.command(key, value)
+
+    def test_fast_command_focus_guard(self):
+        with patch.object(s.win32gui, "GetForegroundWindow", side_effect=[1,1,2]),              patch.object(s.win32process, "GetWindowThreadProcessId", return_value=(3,4)),              patch.object(s.win32gui, "GetClassName", return_value="UnrealWindow"),              patch.object(s.win32api, "GetAsyncKeyState", return_value=0),              patch.object(s.win32gui, "PostMessage") as post, patch.object(s.time, "sleep"):
+            with self.assertRaises(RuntimeError):
+                s.fast.send(1,4,"SoloEnemies",16,lambda: False)
+            post.assert_not_called()
+            with self.assertRaises(RuntimeError):
+                s.fast.send(1,4,"SoloEnemies",16,lambda: True)
+            self.assertEqual(post.call_count,2)
 
     def test_focus(self):
         t=s.Trainer()
@@ -230,16 +330,29 @@ class Review(unittest.TestCase):
             dc.DeleteDC()
             s.win32gui.DeleteObject(bmp.GetHandle())
 
+    def test_current_bone_at_range(self):
+        for distance in (5000., 10000., 20000.):
+            tracker = tr.Tracker()
+            current = (0., 0.)
+            for i in range(121):
+                y = 800 * min(i, 120-i) / 60
+                point = (distance, y, 0.)
+                bot = dict(enemy(x=distance, y=y), aim_point=point)
+                view = ((0.,0.,0.), (*current, 0.), 22.5, 0.)
+                result = tracker.step([bot], view, 1+i/60, 64/85, 5, "angle", 28)
+                current = tr.smooth(current, result)
+                self.assertAlmostEqual(distance*math.tan(math.radians(current[1])), y, places=6)
+
     def test_motion(self):
         for fps in (30, 60, 90, 120):
             for mode in ("move", "stop", "strafe"):
                 with self.subTest(fps=fps, mode=mode):
-                    self.assertLess(motion_error(fps, mode), .15 if mode == "stop" else .01)
+                    self.assertLess(motion_error(fps, mode), .01)
 
 
 def motion_error(fps, mode):
     t = s.Trainer()
-    t.opts.update(aim_strength=7.,aim_fov=5.,aim_part='head',aim_lead=1,aim_pick='angle')
+    t.opts.update(aim_strength=7.,aim_fov=5.,aim_part='head',aim_pick='angle')
     t.game_hwnd=123
     t.model=model()
     t.gm=Mock()
@@ -256,8 +369,7 @@ def motion_error(fps, mode):
             origin=-y if mode=='strafe' else 0.
             t.model.view=((0,origin,0),tuple(rot),75.,now)
             t._apply_aim([enemy(y=y+origin)],1+now)
-            speed=0 if mode=='strafe' or mode=='stop' and now>=.5 else 500
-            ideal=math.degrees(math.atan2(y+speed*math.hypot(2000,y)/60000,2000))
+            ideal=math.degrees(math.atan2(y,2000))
             if now>=.5:
                 err.append(tr.wrap(rot[1]-ideal)**2)
     return math.sqrt(sum(err)/len(err))
