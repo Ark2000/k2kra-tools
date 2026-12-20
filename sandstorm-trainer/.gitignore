@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.log
+config.json
+tracking.release
+black_shots/
+backups/
