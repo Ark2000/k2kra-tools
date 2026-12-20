@@ -83,10 +83,8 @@ class Review(unittest.TestCase):
                 self.assertIs(t.engine,tr)
 
     def test_pages(self):
-        keys = [key for _, group in s.PANEL_GROUPS for key in group]
-        self.assertCountEqual(keys, [row[0] for row in s.PANEL_ITEMS])
         t = s.Trainer()
-        t._save_settings = t.log = Mock()
+        t.log = Mock()
         held = set()
         def press(key):
             held.add(key)
@@ -95,24 +93,74 @@ class Review(unittest.TestCase):
             t.handle_hotkeys()
         with patch.object(s.win32api, "GetAsyncKeyState", side_effect=lambda k: 32768 if k in held else 0):
             press(s.VK_F7)
-            for page, (_, group) in enumerate(s.PANEL_GROUPS):
-                self.assertEqual(t.panel_page, page)
-                self.assertLessEqual(len(group), 7)
-                press(s.VK_UP)
-                self.assertEqual(t.panel_sel, len(group)-1)
-                key = group[-1]
-                before = t.opts.copy()
-                press(s.VK_RETURN)
-                self.assertEqual([k for k in before if t.opts[k] != before[k]], [key])
-                press(s.VK_DOWN)
-                self.assertEqual(t.panel_sel, 0)
-                press(s.VK_PGDN)
-            self.assertEqual(t.panel_page, 0)
-            press(s.VK_PGUP)
-            self.assertEqual(t.panel_page, 3)
+            press(s.VK_UP)
+            self.assertEqual(t.menu.key, "hud")
+            press(s.VK_RETURN)
+            press(s.VK_DOWN)
+            press(s.VK_RIGHT)
+            self.assertEqual(t.menu.page, "custom")
+            old = t.opts["hud_enemy"]
+            press(s.VK_RETURN)
+            self.assertNotEqual(t.opts["hud_enemy"], old)
+            press(s.VK_BACK)
+            self.assertEqual(t.menu.key, "custom")
+            press(s.VK_BACK)
+            self.assertEqual(t.menu.key, "hud")
+            press(s.VK_DOWN)
+            self.assertEqual(t.menu.key, "master")
             press(s.VK_F7)
-            press(s.VK_F7)
-            self.assertEqual(t.panel_page, 0)
+            self.assertFalse(t.panel_open)
+
+    def test_shortcuts_and_save(self):
+        t = s.Trainer()
+        t.log = Mock()
+        with patch.object(s.time, "monotonic", return_value=1.) as clock, patch.object(s, "save_opts") as save:
+            for vk, key in zip((s.VK_INSERT, s.VK_F8, s.VK_DELETE, s.VK_HOME), s.menu.HOME):
+                old = t.opts[key]
+                with patch.object(s.win32api, "GetAsyncKeyState", side_effect=lambda k: 32768 if k == vk else 0):
+                    t.handle_hotkeys()
+                    t.handle_hotkeys()
+                self.assertNotEqual(t.opts[key], old)
+                self.assertIn(t._opt_label(key), t._notice)
+                self.assertEqual(t._notice_until, 3.)
+            t._flush_settings()
+            save.assert_not_called()
+            clock.return_value = 1.5
+            t._flush_settings()
+            t._flush_settings()
+            save.assert_called_once()
+            t._save_settings()
+            t._flush_settings(force=True)
+            self.assertEqual(save.call_count, 2)
+
+    def test_no_repeated_toggle(self):
+        t = s.Trainer()
+        t.panel_open = True
+        t.log = Mock()
+        with patch.object(s.time, "monotonic", return_value=1.) as clock, patch.object(
+            s.win32api, "GetAsyncKeyState", side_effect=lambda k: 32768 if k == s.VK_RIGHT else 0
+        ):
+            old = t.opts["master"]
+            t.handle_hotkeys()
+            clock.return_value = 2.
+            t.handle_hotkeys()
+            self.assertNotEqual(t.opts["master"], old)
+
+    def test_presets(self):
+        opts = s.DEFAULT_OPTS.copy()
+        for key, (_, fields, choices) in s.menu.PRESETS.items():
+            before = opts.copy()
+            names = set()
+            for _ in choices:
+                name = s.menu.cycle_preset(key, opts, 1)
+                self.assertEqual(name, s.menu.preset_name(key, opts))
+                names.add(name)
+            self.assertEqual(names, set(choices))
+            self.assertTrue(all(opts[k] == before[k] for k in opts if k not in fields))
+        opts.update(hud_enemy=False, hud_aim=True)
+        self.assertEqual(s.menu.preset_name("hud_style", opts), "自定义")
+        keys = {k for group in s.menu.PAGES.values() for k in group}
+        self.assertEqual(set(s.DEFAULT_OPTS)-keys, {"fps", "submit_mode"})
 
     def test_panel_render(self):
         t = s.Trainer()
@@ -126,16 +174,29 @@ class Review(unittest.TestCase):
         old = dc.SelectObject(bmp)
         try:
             with patch.object(renderer, "text", wraps=renderer.text) as draw:
-                for page in range(len(s.PANEL_GROUPS)):
-                    t.panel_page = page
-                    panel = t._panel_data(1280, 720)
-                    renderer._draw_panel(dc, 1280, 720, panel)
-                    labels = [c.args[3] for c in draw.call_args_list]
-                    for key, label in s.SHORTCUTS:
-                        self.assertIn(key, labels)
-                        self.assertIn(label, labels)
-                    self.assertLess(panel["y"] + panel["h"], 720)
-                    draw.reset_mock()
+                for page, keys in s.menu.PAGES.items():
+                    for i, key in enumerate(keys):
+                        t.menu.path = [(page, i)]
+                        panel = t._panel_data(1280, 720)
+                        renderer._draw_panel(dc, 1280, 720, panel)
+                        labels = [c.args[3] for c in draw.call_args_list]
+                        for label in ("F7", "End", panel["hint"]):
+                            self.assertIn(label, labels)
+                        if page == "home":
+                            for shortcut in s.menu.SHORTCUTS.values():
+                                self.assertIn(shortcut, labels)
+                        else:
+                            self.assertIn("Backspace  返回", labels)
+                        self.assertLess(panel["y"] + panel["h"], 720)
+                        for call in draw.call_args_list:
+                            _, x, y, text, _, size, weight = call.args
+                            dc.SelectObject(ov.font(size, weight))
+                            width, height = dc.GetTextExtent(text)
+                            x -= width * {"left": 0, "center": .5, "right": 1}[call.kwargs["align"]]
+                            self.assertGreaterEqual(x, panel["x"], text)
+                            self.assertLessEqual(x+width, panel["x"]+panel["w"], text)
+                            self.assertLessEqual(y+height, panel["y"]+panel["h"], text)
+                        draw.reset_mock()
         finally:
             dc.SelectObject(old)
             dc.DeleteDC()

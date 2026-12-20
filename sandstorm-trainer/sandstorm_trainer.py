@@ -4,6 +4,7 @@
 仅用于单机 / 本地主机 (Listen Server) 对抗 AI 的本地游戏。
 读取游戏数据绘制叠加层。开启吸附并锁定时写入视角，仅在游戏前台工作。
 """
+import trainer_menu as menu
 import tempfile, hashlib, types, tracking
 from pathlib import Path
 import ctypes, ctypes.wintypes as wt, struct, math, time, sys, os, subprocess, traceback, json, threading
@@ -121,26 +122,25 @@ DEFAULT_OPTS = {
     "aim_enabled": False, "aim_fov": 5.0, "aim_part": "head", "aim_strength": 14.0,
     "aim_pick": "dist", "aim_ads_only": True, "aim_lead": 1,
     "hud_enemy": True, "hud_nearest": True, "hud_aim": True, "hud_status": True,
-    "hud_keys": False, "hud_fps": False, "hud_aim_cfg": False,
+    "hud_keys": True, "hud_fps": False, "hud_aim_cfg": False,
 }
 AIM_PICK_OPTIONS = ("dist", "angle")
 AIM_PICK_TEXT = {"dist": "最近距离", "angle": "最靠近准星"}
 AIM_LEAD_OPTIONS = (0, 1, 2, 3)
-AIM_LEAD_TEXT = {0: "关", 1: "标准", 2: "加强", 3: "极限"}
+AIM_LEAD_TEXT = {0: "关", 1: "标准 600 m/s", 2: "较慢 350 m/s", 3: "低速 200 m/s"}
 AIM_LEAD_SPEED = {1: 600.0, 2: 350.0, 3: 200.0}     # 弹速 m/s（数值越小提前量越大）
 SUBMIT_MODES = ("dirty", "full", "legacy")
-SUBMIT_MODE_TEXT = {"dirty": "局部脏矩形", "full": "整窗 Indirect", "legacy": "原版整窗"}
 FPS_OPTIONS = (30, 60, 90, 120)
 DIST_OPTIONS = (0, 50, 100, 150, 200, 300)
 AIM_FOV_OPTIONS = (3.0, 5.0, 8.0, 12.0, 18.0)
 AIM_PART_OPTIONS = ("head", "neck", "chest")
 AIM_PART_TEXT = {"head": "头部", "neck": "颈部", "chest": "胸部"}
 AIM_STRENGTH_OPTIONS = (7.0, 14.0, 28.0, 80.0)
-AIM_STRENGTH_TEXT = {7.0: "轻 · 平滑", 14.0: "中", 28.0: "强", 80.0: "瞬吸"}
-# 吸附部位相对角色中心的高度偏移（cm）：方框从 loc-88 到 loc+88
+AIM_STRENGTH_TEXT = {7.0: "轻柔", 14.0: "均衡", 28.0: "快速", 80.0: "即时"}
+# 瞄准部位相对角色中心的高度偏移（cm）：方框从 loc-88 到 loc+88
 # 头部 76 落在头顶打不到，改为 头部 64（头中间）/ 颈部 52 / 胸部 15
 AIM_PART_DZ = {"head": 64.0, "neck": 52.0, "chest": 15.0}
-# 吸附部位相对胶囊体半高的比例（站立基准 halfH=85：头部 64 / 颈部 52 / 胸部 15）；蹲下(51)、趴下按半高等比下移
+# 瞄准部位相对胶囊体半高的比例（站立基准 halfH=85：头部 64 / 颈部 52 / 胸部 15）；蹲下(51)、趴下按半高等比下移
 AIM_HH_REF = 85.0
 AIM_PART_RATIO = {k: v / AIM_HH_REF for k, v in AIM_PART_DZ.items()}
 
@@ -148,20 +148,18 @@ AIM_PART_RATIO = {k: v / AIM_HH_REF for k, v in AIM_PART_DZ.items()}
 PANEL_ITEMS = [
     ("master", "总开关", "bool"),
     ("show_enemy", "显示敌人", "bool"),
-    ("show_ally", "显示队友", "bool"),
-    ("show_arrows", "屏幕外方向箭头", "bool"),
+    ("show_ally", "队友标记", "bool"),
+    ("show_arrows", "屏外指示", "bool"),
     ("snaplines", "敌人连线", "bool"),
     ("show_hpbar", "血量条", "bool"),
     ("show_labels", "名称 + 距离文字", "bool"),
     ("max_dist", "距离上限", "cycle"),
-    ("fps", "帧率上限", "cycle"),
-    ("submit_mode", "渲染方式", "cycle"),
-    ("aim_enabled", "瞄准吸附", "bool"),
+    ("aim_enabled", "辅助瞄准", "bool"),
     ("aim_fov", "吸附范围", "cycle"),
-    ("aim_pick", "吸附选人", "cycle"),
-    ("aim_part", "吸附部位", "cycle"),
-    ("aim_strength", "吸附力度", "cycle"),
-    ("aim_ads_only", "仅开镜时吸附", "bool"),
+    ("aim_pick", "优先目标", "cycle"),
+    ("aim_part", "瞄准部位", "cycle"),
+    ("aim_strength", "跟随力度", "cycle"),
+    ("aim_ads_only", "仅在开镜时启用", "bool"),
     ("aim_lead", "移动预判", "cycle"),
     ("hud_enemy", "HUD · 敌人数量", "bool"),
     ("hud_nearest", "HUD · 最近敌人距离", "bool"),
@@ -173,35 +171,22 @@ PANEL_ITEMS = [
 ]
 VK_F7, VK_F8, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN = 0x76, 0x77, 0x26, 0x28, 0x25, 0x27, 0x0D
 
-VK_PGUP, VK_PGDN = 0x21, 0x22
-PANEL_GROUPS = (
-    ("常用", ("master", "aim_enabled", "show_enemy", "show_ally", "show_arrows")),
-    ("瞄准", ("aim_ads_only", "aim_part", "aim_pick", "aim_fov", "aim_strength", "aim_lead")),
-    ("标记", ("snaplines", "show_hpbar", "show_labels", "max_dist", "fps", "submit_mode")),
-    ("HUD", ("hud_enemy", "hud_nearest", "hud_aim", "hud_status", "hud_keys", "hud_fps", "hud_aim_cfg")),
-)
+VK_BACK = 0x08
 ITEM_INDEX = {item[0]: i for i, item in enumerate(PANEL_ITEMS)}
-SHORTCUTS = (("F7", "设置面板"), ("F8", "瞄准吸附"), ("End", "退出助手"),
-             ("Insert", "总开关"), ("Delete", "队友标记"), ("Home", "方向箭头"))
-PANEL_W = 510
-PANEL_ROW_H = 34
-PANEL_HEAD_H = 80
-PANEL_PAD_TOP = 8
-PANEL_FOOT_H = 118
+PANEL_W = 460
+PANEL_ROW_H = 40
 PANEL_MARGIN_RIGHT = 24
-PANEL_Y = 84
+PANEL_Y = 64
 
 COL_SPLINE_ENEMY = rgb(200, 75, 75)
-COL_SPLINE_ALLY  = rgb(75, 200, 110)
-COL_PANEL_BG     = rgb(22, 29, 41)
-COL_PANEL_HEAD   = rgb(40, 55, 73)
-COL_PANEL_SEL    = rgb(39, 68, 91)
-COL_PANEL_LINE   = rgb(110, 140, 180)
-COL_PANEL_ACCENT = rgb(105, 219, 237)
-COL_PANEL_TEXT   = rgb(240, 244, 250)
-COL_PANEL_DIM    = rgb(184, 199, 216)
-COL_PANEL_ON     = rgb(110, 255, 150)
-COL_PANEL_OFF    = rgb(255, 120, 110)
+COL_SPLINE_ALLY = rgb(75, 200, 110)
+COL_PANEL_BG = rgb(23, 25, 27)
+COL_PANEL_HEAD = rgb(49, 51, 52)
+COL_PANEL_SEL = rgb(64, 51, 32)
+COL_PANEL_LINE = rgb(72, 73, 72)
+COL_PANEL_ACCENT = rgb(255, 190, 85)
+COL_PANEL_TEXT = rgb(244, 242, 235)
+COL_PANEL_DIM = rgb(185, 187, 186)
 
 
 def load_opts(path=CONFIG_PATH):
@@ -261,10 +246,6 @@ def opt_value_text(key, opts):
     v = opts.get(key, DEFAULT_OPTS.get(key))
     if key == "max_dist":
         return "不限" if not v else "%d m" % int(v)
-    if key == "fps":
-        return "%d FPS" % int(v)
-    if key == "submit_mode":
-        return SUBMIT_MODE_TEXT.get(v, str(v))
     if key == "aim_fov":
         return "%g°" % float(v)
     if key == "aim_part":
@@ -286,8 +267,6 @@ def panel_adjust(opts, index, delta):
         return key
     if key == "max_dist":
         seq = DIST_OPTIONS
-    elif key == "fps":
-        seq = FPS_OPTIONS
     elif key == "aim_fov":
         seq = AIM_FOV_OPTIONS
     elif key == "aim_part":
@@ -299,17 +278,18 @@ def panel_adjust(opts, index, delta):
     elif key == "aim_strength":
         seq = AIM_STRENGTH_OPTIONS
     else:
-        seq = SUBMIT_MODES
+        raise KeyError(key)
     cur = opts.get(key, DEFAULT_OPTS[key])
     i = seq.index(cur) if cur in seq else 0
     opts[key] = seq[(i + (delta if delta else 1)) % len(seq)]
     return key
 
 
-def panel_rect(W, H, panel_open):
+def panel_rect(W, H, panel_open, page="home"):
     if not panel_open:
         return None
-    ph = PANEL_HEAD_H + PANEL_PAD_TOP + max(len(keys) for _, keys in PANEL_GROUPS) * PANEL_ROW_H + PANEL_FOOT_H
+    ph = 166 + len(menu.PAGES[page]) * PANEL_ROW_H
+    ph += {"home": 32, "hud": 56}.get(page, 0)
     x = max(8, W - PANEL_W - PANEL_MARGIN_RIGHT)
     y = PANEL_Y
     if y + ph > H - 8:
@@ -1098,7 +1078,7 @@ def build_primitives(model: EspModel, cmds, W, H, opts):
                 placed_labels.append(rect)
                 prims.append(("text", is_enemy, rect[0], rect[1], label))
         elif show_arrows:
-            # 屏幕外方向箭头：先记录，稍后按所在边缘均匀排布
+            # 屏外指示：先记录，稍后按所在边缘均匀排布
             tx_, ty_, tz_ = pr.to_cam((loc[0], loc[1], loc[2] + 20))
             if tx_ > 1.0:
                 vx, vy = ty_ / tx_, -tz_ / tx_
@@ -1234,7 +1214,7 @@ class Overlay:
         self.last_area = 0.0
         self.last_full_ts = 0.0
         self.on_event = None            # 事件回调（由 Trainer 设置，用于写 black_events.log）
-        self.submit_mode = None         # 运行时可切换: debug 面板的 "dirty" / "full" / "legacy"
+        self.submit_mode = None
         self.last_hide_why = ""         # 最近一次隐藏原因（写进黑屏日志方便定位）
         self._font_cache = {}
         self._pens = {}
@@ -1603,7 +1583,7 @@ class Overlay:
             self._need_full = False
         return True
 
-    def render(self, draw_fn, rects=None):
+    def render(self, draw_fn, rects=None, panel=None):
         """局部脏矩形渲染 + 局部提交：
         只清零/重算有变化的区域；提交时只把脏矩形的包围盒推给 DWM（整窗刷新的时机由 _need_full 控制）。"""
         if not self.visible or self._memdc is None:
@@ -1639,6 +1619,11 @@ class Overlay:
                 np.maximum(np.maximum(sub[..., 0], sub[..., 1]), sub[..., 2], out=a)
             dirty_rect = (min(r[0] for r in union), min(r[1] for r in union),
                           max(r[2] for r in union), max(r[3] for r in union))
+        if panel:
+            # Keep the dark card legible even against a bright sky.
+            px, py = panel["x"], panel["y"]
+            alpha = arr[py:py+panel["h"], px:px+panel["w"], 3]
+            np.maximum(alpha, 235, out=alpha)
         self._prev_dirty = new_dirty
         self._submit(dirty_rect, full)
 
@@ -1846,7 +1831,7 @@ class Renderer:
 
     def collect_rects(self, prims, W, H):
         """渲染前预先计算所有绘制区域的包围盒（脏矩形），避免绘制后才知道画了哪里"""
-        rects = [(0, 0, 760, 150)]         # 左上角 HUD
+        rects = [(0, 0, 760, 182)]         # 左上角 HUD
         for p in prims:
             kind = p[0]
             if kind == "box":
@@ -1934,12 +1919,12 @@ class Renderer:
                 rects.append((min(ax, b1[0], b2[0], tip[0]) - 6, min(ay, b1[1], b2[1], tip[1]) - 6,
                               max(ax, b1[0], b2[0], tip[0]) + 6, max(ay, b1[1], b2[1], tip[1]) + 6))
                 rects.append((lx - 2, ly - 2, lx + tw + 4, ly + 22))
-        # HUD 区域
-        self._hud(dc, W, H, model, opts, stats, prims)
-        rects.append((0, 0, 760, 150))
-        # 设置面板（类 ImGui 风格）
+        if opts["master"]:
+            self._hud(dc, W, H, model, opts, stats, prims)
         if self.panel is not None:
             self._draw_panel(dc, W, H, self.panel)
+        elif stats.get("notice"):
+            self.text(dc, 16, 151, stats["notice"], COL_PANEL_ACCENT, 17, 700)
 
     def _draw_panel(self, dc, W, H, panel):
         x, y, w, h = (panel[k] for k in ("x", "y", "w", "h"))
@@ -1950,42 +1935,55 @@ class Renderer:
         def text(left, top, label, color=COL_PANEL_TEXT, size=16, align="left"):
             self.text(dc, x+left, y+top, label, color, size, 600, shadow=False, align=align)
 
-        fill(0, 0, w, h, COL_PANEL_LINE)
-        fill(1, 1, w-2, h-2, COL_PANEL_BG)
-        text(18, 10, "训练助手", size=19)
-        text(w-18, 13, "PgUp / PgDn  切换分类", COL_PANEL_DIM, 15, "right")
-        tab = (w-30) // len(PANEL_GROUPS)
-        fill(15, PANEL_HEAD_H-1, w-30, 1, COL_PANEL_LINE)
-        for i, (name, _) in enumerate(PANEL_GROUPS):
-            active = i == panel["page"]
-            left = 15 + i*tab
-            if active:
-                fill(left, 43, tab, 37, COL_PANEL_HEAD)
-                fill(left, 77, tab, 3, COL_PANEL_ACCENT)
-            text(left+tab//2, 50, name, COL_PANEL_TEXT if active else COL_PANEL_DIM, 16, "center")
+        accent, dim = COL_PANEL_ACCENT, COL_PANEL_DIM
+        home = panel["page"] == "home"
 
-        for i, (label, value, kind, enabled, selected) in enumerate(panel["rows"]):
-            top = PANEL_HEAD_H + PANEL_PAD_TOP + i*PANEL_ROW_H
+        def keycap(left, top, label, width):
+            fill(left, top, width, 24, COL_PANEL_HEAD)
+            fill(left, top+23, width, 1, COL_PANEL_LINE)
+            text(left+width//2, top+2, label, COL_PANEL_TEXT, 14, "center")
+
+        fill(0, 0, w, h, COL_PANEL_BG)
+        fill(0, 0, w, 3, accent)
+        text(20, 15, "SANDSTORM   /   " + panel["title"], size=18)
+        text(w-20, 17, panel["status"], accent, 15, "right")
+        fill(18, 51, w-36, 1, COL_PANEL_LINE)
+        top = 60
+        for i, (label, value, kind, selected, key) in enumerate(panel["rows"]):
+            if home and i == 4:
+                fill(20, top+5, w-40, 1, COL_PANEL_LINE)
+                text(21, top+10, "偏好设置", dim, 14)
+                top += 32
             if selected:
                 fill(10, top, w-20, PANEL_ROW_H-2, COL_PANEL_SEL)
-                fill(10, top, 3, PANEL_ROW_H-2, COL_PANEL_ACCENT)
-            text(23, top+5, label)
-            color = (COL_PANEL_ON if enabled else COL_PANEL_DIM) if kind == "bool" else COL_PANEL_TEXT
-            text(w-23, top+5, value, color, 16, "right")
-
-        foot = h-PANEL_FOOT_H
-        fill(15, foot, w-30, 1, COL_PANEL_LINE)
-        for i, (key, action) in enumerate(SHORTCUTS):
-            left = 15 + i%3 * 160
-            top = foot + 10 + i//3 * 32
-            fill(left, top, 61, 26, COL_PANEL_HEAD)
-            text(left+30, top+3, key, COL_PANEL_ACCENT, 15, "center")
-            text(left+69, top+3, action, size=15)
-        text(w//2, foot+82, "↑ ↓  选择      ← →  调整      Enter  切换      F7  关闭", COL_PANEL_DIM, 15, "center")
+                fill(10, top, 3, PANEL_ROW_H-2, accent)
+            text(24, top+8, label, accent if selected else COL_PANEL_TEXT, 17)
+            if key:
+                keycap(w-164, top+7, key, 64)
+            if kind == "bool":
+                text(w-24, top+8, "●  开" if value else "○  关", accent if value else dim, 16, "right")
+            elif kind == "link":
+                text(w-49, top+9, value, dim, 15, "right")
+                text(w-23, top+5, "›", accent, 21, "right")
+            else:
+                text(w-24, top+9, ("‹  "+value+"  ›") if selected else value,
+                     accent if selected else COL_PANEL_TEXT, 16, "right")
+            top += PANEL_ROW_H
+        if panel["page"] == "hud":
+            text(23, top+9, "当前显示", dim, 14)
+            text(23, top+30, panel["summary"], size=15)
+        fill(18, h-96, w-36, 1, COL_PANEL_LINE)
+        text(21, h-85, panel["hint"], dim, 15)
+        text(21, h-54, "↑ ↓  选择     ← →  调整     Enter  确认", size=14)
+        if not home:
+            text(w-20, h-54, "Backspace  返回", dim, 14, "right")
+        keycap(20, h-30, "F7", 36)
+        text(63, h-28, "关闭面板", dim, 14)
+        keycap(w-149, h-30, "End", 46)
+        text(w-95, h-28, "退出助手", dim, 14)
 
     def _hud(self, dc, W, H, model, opts, stats, prims):
-        """左上角 HUD：每一项都可在 F7 面板「HUD · xxx」里开关；按顺序竖向排列，最多 5 行。
-        默认：状态(有才显示) / 敌人数量 · 最近距离 / 吸附状态；热键、叠加层帧率、吸附参数默认关。"""
+        """按界面显示设置绘制左上角信息。"""
         try:
             lines = []
             n_enemy = stats.get("n_enemy", 0)
@@ -2034,8 +2032,10 @@ class Trainer:
         self.model = None
         self.opts = load_opts()
         self.panel_open = False
-        self.panel_sel = 0
-        self.panel_page = 0
+        self.menu = menu.Menu()
+        self._save_at = None
+        self._notice_until = 0.
+        self._notice = ""
         self.running = True
         self.game_hwnd = None
         self.last_init_try = 0.0
@@ -2232,9 +2232,17 @@ class Trainer:
             self.aim_locked = True
 
     def _save_settings(self):
+        self._save_at = time.monotonic() + .45
+
+    def _flush_settings(self, force=False):
+        if self._save_at is None or (not force and time.monotonic() < self._save_at):
+            return
+        self._save_at = None
         try:
             save_opts(self.opts)
         except OSError as exc:
+            self._notice = "保存失败，改动仅本次有效"
+            self._notice_until = time.monotonic() + 2
             self.log(f"设置只在本次运行生效，保存失败 {exc}")
 
     def _poll_inputs(self, active):
@@ -2242,12 +2250,13 @@ class Trainer:
             self._focused = False
             self._reset_aim()
             self.panel_open = False
+            self._notice_until = 0.
             return
         if not self._focused:
             self._focused = True
             self._repeat_state.clear()
             keys = (VK_INSERT, VK_DELETE, VK_HOME, VK_END, VK_F7, VK_F8,
-                    VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_PGUP, VK_PGDN)
+                    VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_BACK)
             self._hotkey_state = {k: bool(win32api.GetAsyncKeyState(k) & 0x8000) for k in keys}
             return
         self.handle_hotkeys()
@@ -2282,57 +2291,63 @@ class Trainer:
                 return label
         return key
 
-    def _set_opt(self, key, value, announce=True):
-        self.opts[key] = value
-        if key == "submit_mode" and self.overlay is not None:
-            self.overlay.submit_mode = value
+    def _change(self, key, step, shortcut=False):
+        if key in menu.PRESETS:
+            message = menu.PRESETS[key][0] + "  " + menu.cycle_preset(key, self.opts, step)
+        else:
+            panel_adjust(self.opts, ITEM_INDEX[key], step)
+            value = self.opts[key]
+            state = ("已开启" if value else "已关闭") if isinstance(value, bool) else opt_value_text(key, self.opts)
+            message = self._opt_label(key) + "  " + state
         self._save_settings()
-        if announce:
-            self.log(f"{self._opt_label(key)}: {opt_value_text(key, self.opts)}")
+        self.log(message)
+        if shortcut and not self.panel_open:
+            self._notice = message
+            self._notice_until = time.monotonic() + 2
 
     def handle_hotkeys(self):
-        if self._key_pressed(VK_INSERT):
-            self._set_opt("master", not self.opts["master"])
-        if self._key_pressed(VK_DELETE):
-            self._set_opt("show_ally", not self.opts["show_ally"])
-        if self._key_pressed(VK_HOME):
-            self._set_opt("show_arrows", not self.opts["show_arrows"])
-        if self._key_pressed(VK_F8):
-            self._set_opt("aim_enabled", not self.opts.get("aim_enabled", False))
-        if self._key_pressed(VK_F7):
-            self.panel_open = not self.panel_open
-            self.log(f"设置面板: {'开' if self.panel_open else '关'}")
-            if self.panel_open:
-                self.panel_page = self.panel_sel = 0
-            if self.overlay is not None:
-                self.overlay._need_full = True
-        # 方向键 / 回车每帧都采样一次（即使面板关着），避免游戏里按住方向键时刚开面板就误触发；
-        # 支持长按连发：按下立即触发一次，按住超过 0.38s 后每 0.07s 连发。
-        now_t = time.monotonic()
-        up = self._key_repeat(VK_UP, now_t)
-        down = self._key_repeat(VK_DOWN, now_t)
-        left = self._key_repeat(VK_LEFT, now_t)
-        right = self._key_repeat(VK_RIGHT, now_t)
-        enter = self._key_pressed(VK_RETURN)
-        prev_page = self._key_pressed(VK_PGUP)
-        next_page = self._key_pressed(VK_PGDN)
-        if self.panel_open:
-            if prev_page or next_page:
-                self.panel_page = (self.panel_page + next_page - prev_page) % len(PANEL_GROUPS)
-                self.panel_sel = 0
-            keys = PANEL_GROUPS[self.panel_page][1]
-            self.panel_sel = (self.panel_sel + down - up) % len(keys)
-            delta = right - left
-            if delta or enter:
-                index = ITEM_INDEX[keys[self.panel_sel]]
-                key = panel_adjust(self.opts, index, delta or 1)
-                if key == "submit_mode" and self.overlay is not None:
-                    self.overlay.submit_mode = self.opts["submit_mode"]
-                self._save_settings()
-                self.log(f"设置 · {self._opt_label(key)}: {opt_value_text(key, self.opts)}")
         if self._key_pressed(VK_END):
-            self.log("收到退出指令，正在关闭 ...")
             self.running = False
+            return
+        for vk, key in ((VK_INSERT, "master"), (VK_F8, "aim_enabled"),
+                        (VK_DELETE, "show_ally"), (VK_HOME, "show_arrows")):
+            if self._key_pressed(vk):
+                self._change(key, 1, shortcut=True)
+        toggle = self._key_pressed(VK_F7)
+        back = self._key_pressed(VK_BACK)
+        enter = self._key_pressed(VK_RETURN)
+        now = time.monotonic()
+        up, down, left, right = (self._key_repeat(k, now) for k in (VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT))
+        if toggle:
+            self.panel_open = not self.panel_open
+            self.menu = menu.Menu()
+            self._notice_until = 0.
+            self._repeat_state.clear()
+            if self.overlay:
+                self.overlay._need_full = True
+            return
+        if not self.panel_open:
+            return
+        if back:
+            if not self.menu.back():
+                self.panel_open = False
+            return
+        if up or down:
+            self.menu.move(down - up)
+            return
+        key = self.menu.key
+        if key in menu.PAGES:
+            if enter or right:
+                self.menu.enter()
+                self._repeat_state.clear()
+            elif left:
+                self.menu.back()
+            return
+        if enter or left != right:
+            self._change(key, (right - left) or 1)
+            if key in menu.PRESETS or isinstance(self.opts[key], bool):
+                self._repeat_state.pop(VK_LEFT, None)
+                self._repeat_state.pop(VK_RIGHT, None)
 
     def run(self):
         print("=" * 66)
@@ -2354,7 +2369,7 @@ class Trainer:
                 except Exception:
                     self.log("循环异常:\n" + traceback.format_exc(), once=True)
                 dt = time.perf_counter() - t_frame
-                fps = max(15, int(self.opts.get("fps", 60) or 60))
+                fps = self.opts["fps"] if self._focused else 20
                 time.sleep(max(0.001, 1.0 / fps - dt))
                 now_perf = time.perf_counter()
                 elapsed = max(0.001, now_perf - prev_loop_t)
@@ -2365,6 +2380,7 @@ class Trainer:
 
     def tick(self):
         now = time.time()
+        self._flush_settings()
         self._check_update()
         if not self.gm.alive() or self._bad_handle:
             self._poll_inputs(False)
@@ -2406,7 +2422,8 @@ class Trainer:
         self._poll_inputs(active)
         if not self.running:
             return
-        if not active or (not self.opts["master"] and not self.panel_open):
+        notice = self._notice if time.monotonic() < self._notice_until else ""
+        if not active or (not self.opts["master"] and not self.panel_open and not notice):
             self._reset_aim()
             why = "inactive" if not active else "master_off"
             if self.overlay.mode == "child":
@@ -2486,21 +2503,43 @@ class Trainer:
             self.renderer.panel = self._panel_data(w, h)
         else:
             self.renderer.panel = None
-        prims, stats = build_primitives(self.model, cmds, w, h, self.opts)
+        prims, stats = build_primitives(self.model, cmds, w, h, self.opts) if self.opts["master"] else ([], {})
+        stats["notice"] = notice
         stats["aim_locked"] = bool(self.aim_locked)
         stats["render_fps"] = self.fps_ema
         rects = self.renderer.collect_rects(prims, w, h)
-        self.overlay.render(lambda dc, W, H: self.renderer.draw(dc, W, H, prims, self.model, self.opts, stats), rects)
+        self.overlay.render(lambda dc, W, H: self.renderer.draw(dc, W, H, prims, self.model, self.opts, stats), rects, self.renderer.panel)
         self._poll_black(cx, cy, w, h)
 
     def _panel_data(self, width, height):
+        opts, page = self.opts, self.menu.page
         rows = []
-        for i, key in enumerate(PANEL_GROUPS[self.panel_page][1]):
-            _, label, kind = PANEL_ITEMS[ITEM_INDEX[key]]
-            rows.append((label.removeprefix("HUD · "), opt_value_text(key, self.opts),
-                         kind, bool(self.opts[key]), i == self.panel_sel))
-        x, y, w, h = panel_rect(width, height, True)
-        return dict(rows=rows, x=x, y=y, w=w, h=h, page=self.panel_page)
+        for key in menu.PAGES[page]:
+            if key in menu.PAGES:
+                label, kind = menu.TITLES[key], "link"
+                if key == "aim":
+                    value = " · ".join(opt_value_text(k, opts) for k in ("aim_part", "aim_strength", "aim_fov"))
+                elif key in ("marks", "hud"):
+                    value = menu.preset_name("mark_style" if key == "marks" else "hud_style", opts)
+                elif key == "advanced":
+                    value = opt_value_text("aim_pick", opts)
+                else:
+                    value = f'{sum(opts[k] for k in menu.HUD)} / {len(menu.HUD)}'
+            elif key in menu.PRESETS:
+                label, kind, value = menu.PRESETS[key][0], "cycle", menu.preset_name(key, opts)
+            else:
+                _, label, kind = PANEL_ITEMS[ITEM_INDEX[key]]
+                label = label.removeprefix("HUD · ")
+                value = opts[key] if kind == "bool" else opt_value_text(key, opts)
+            rows.append((label, value, kind, key == self.menu.key, menu.SHORTCUTS.get(key)))
+        summary = " · ".join(name for k, name in zip(menu.HUD, ("数量", "距离", "瞄准", "状态", "F7", "帧率", "参数")) if opts[k])
+        status = "总开关已关" if not opts["master"] else ("瞄准已暂停" if opts["aim_enabled"] else "运行中")
+        hint = menu.HINTS.get(self.menu.key, "调整左上角显示，关闭面板后保留。")
+        if self._notice.startswith("保存失败") and time.monotonic() < self._notice_until:
+            hint = self._notice
+        x, y, w, h = panel_rect(width, height, True, page)
+        return dict(rows=rows, x=x, y=y, w=w, h=h, page=page, title=menu.TITLES[page],
+                    hint=hint, status=status, summary=summary or "已隐藏")
 
     def _black_ctx(self):
         try:
@@ -2565,6 +2604,7 @@ class Trainer:
         return out[0] if out else None
 
     def shutdown(self):
+        self._flush_settings(force=True)
         try:
             if self._probe is not None:
                 self._probe.stop()
