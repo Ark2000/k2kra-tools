@@ -13,6 +13,34 @@ def model():
                            view=((0,0,0),(0,0,0),75.,0.))
 
 class Review(unittest.TestCase):
+    def test_fractional_health_and_death_flags(self):
+        gm = Mock()
+        gm.u64.return_value = 0x20000
+        gm.f32.return_value = 85.
+        esp = s.EspModel(SimpleNamespace(gm=gm))
+        esp.ps_team[0x20000] = 1
+        esp.ps_name[0x20000] = "Bot"
+        # Recorded sequence: 100 -> 0.20 (still active) -> -116.55 (dead).
+        for hp, active, dying, visible in (
+            (100., 1, 0, True), (.2, 1, 0, True), (-116.55, 0, 1, False),
+            (.5, 1, 0, True), (0., 1, 0, False), (-1., 1, 0, False),
+            (.2, 0, 0, False), (.2, 1, 1, False), (float("nan"), 1, 0, False),
+        ):
+            with self.subTest(hp=hp, active=active, dying=dying):
+                gm.read.side_effect = [
+                    struct.pack("<ff", hp, 100.),
+                    bytes([active]) + bytes(15) + bytes([dying]),
+                    struct.pack("<fff", 6490., 0., 0.),
+                ]
+                char = esp._read_char(0x30000)
+                self.assertEqual(char is not None, visible)
+                if visible:
+                    _, health, maximum, loc, name, ps, hh = char
+                    cmd = dict(kind="enemy", hp=health, maxhp=maximum, loc=loc,
+                               dist=64.9, name=name, ps=ps, hh=hh)
+                    shapes, _ = s.build_primitives(model(), [cmd], 2560, 1600, s.DEFAULT_OPTS)
+                    self.assertIn("box", [shape[0] for shape in shapes])
+
     def test_focus(self):
         t=s.Trainer()
         with patch.object(s.win32api,'GetAsyncKeyState',return_value=32768) as key:

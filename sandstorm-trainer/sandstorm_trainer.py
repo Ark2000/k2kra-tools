@@ -911,7 +911,8 @@ class EspModel:
             if team is None:
                 return None
         hp, maxhp = struct.unpack("<ff", gm.read(a + OFF_SOLDIER_HEALTH, 8))
-        if not (maxhp > 0.5 and hp > 0.5):
+        # Bot 受伤后可能只剩 0.20 HP，保留所有正血量角色，再检查存活状态。
+        if not (maxhp > 0.5 and hp > 0.0):
             return None
         # 二次判活（实测校准）：存活角色 bCharacterActive(0x500)==1 且 bIsDying(0x510)==0；
         # 死亡角色 active=0 / dying=1。即使个别死亡方式下 Health 还没来得及变负，这里也会立即排除。
