@@ -14,6 +14,8 @@ Features:
   - Closed-loop clock-drift servo comparing framesWritten vs hardware
     getPlaybackHeadPosition() (+/-1 frame micro-adjust keeps fill in 20..45 ms
     indefinitely, eliminating crystal drift between PC and Android DAC)
+  - Backlog cap: after a stall, late packets are discarded until AudioTrack
+    fill + unread socket data is at most 60 ms, so latency cannot accumulate
 """
 
 import datetime
@@ -308,6 +310,7 @@ def build_dex() -> bytes:
         (T_SOCK, "getInputStream", (T_IS, ())),
         (T_DIS, "<init>", (T_V, (T_IS,))),
         (T_DIS, "readFully", (T_V, (T_B_ARR, T_I, T_I))),
+        (T_DIS, "available", (T_I, ())),
         (T_SELF, "<init>", (T_V, ())),
         (T_SELF, "onCreate", (T_V, ())),
         (T_SELF, "onStartCommand", (T_I, (T_INTENT, T_I, T_I))),
@@ -385,8 +388,10 @@ def build_dex() -> bytes:
     OP_INVOKE_SUPER = 0x6F
     OP_INVOKE_DIRECT = 0x70
     OP_INVOKE_STATIC = 0x71
+    OP_ADD_INT = 0x90
     OP_SUB_INT = 0x91
     OP_ADD_INT_LIT16 = 0xD0
+    OP_SHL_INT_LIT8 = 0xE0
 
     code_init = (
         op_35c(OP_INVOKE_DIRECT, midx[(T_SVC, "<init>", (T_V, ()))], [0])
@@ -530,6 +535,16 @@ def build_dex() -> bytes:
     emit(op_35c(OP_INVOKE_VIRTUAL, midx[(T_AT, "getPlaybackHeadPosition", (T_I, ()))], [6]))
     emit(op_11x(OP_MOVE_RESULT, 1))
     emit(op_23x(OP_SUB_INT, 0, 9, 1))
+
+    # Drop this packet if fill (frames * 4 bytes) + unread socket bytes > 60 ms.
+    # Reading without playing drains the TCP/adb queues behind the socket too;
+    # the +/-1 frame servo alone would need many minutes to do that.
+    emit(op_35c(OP_INVOKE_VIRTUAL, midx[(T_DIS, "available", (T_I, ()))], [8]))
+    emit(op_11x(OP_MOVE_RESULT, 3))
+    emit(op_23x(OP_SHL_INT_LIT8, 4, 0, 2))
+    emit(op_23x(OP_ADD_INT, 3, 3, 4))
+    emit(op_21s(OP_CONST_16, 4, 11520))
+    emit_branch_22t(OP_IF_GT, 3, 4, "inner_loop")
 
     emit_branch_21t(OP_IF_LTZ, 0, "resync")
     emit(op_21s(OP_CONST_16, 3, 960))

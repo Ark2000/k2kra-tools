@@ -1,3 +1,6 @@
 usb_speaker_server.exe
+usb_speaker_server.new.exe
+usb_speaker_server.state
 usbspeaker.apk
 *.log
+player/test_jitter.exe

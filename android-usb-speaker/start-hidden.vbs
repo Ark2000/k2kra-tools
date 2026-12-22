@@ -1,4 +1,3 @@
-Set fso = CreateObject("Scripting.FileSystemObject")
-dir = fso.GetParentFolderName(WScript.ScriptFullName)
-cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & dir & "\run-bg.ps1"""
-CreateObject("WScript.Shell").Run cmd, 0, False
+' Starts the speaker without a console window, for shortcuts and scheduled tasks.
+dir = CreateObject("Scripting.FileSystemObject").GetParentFolderName(WScript.ScriptFullName)
+CreateObject("WScript.Shell").Run """" & dir & "\start.cmd""", 0, False
